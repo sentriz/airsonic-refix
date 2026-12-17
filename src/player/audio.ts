@@ -117,6 +117,7 @@ export class AudioController {
       this.ondurationchange(this.duration())
     }
     this.pipeline.audio.onpause = () => {
+      this.context.suspend()
       this.onpause()
     }
     this.ondurationchange(this.duration())
@@ -157,6 +158,8 @@ export class AudioController {
         throw error
       }
       await this.fadeIn()
+    } else {
+      await this.context.suspend()
     }
   }
 
