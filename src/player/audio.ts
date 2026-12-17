@@ -22,6 +22,9 @@ export class AudioController {
   private replayGain: ReplayGain | null = null
   private offset = 0
   private seekable = true
+  private url?: string
+  private position = 0
+  private playbackRate = 1.0
 
   private context = new AudioContext()
   private pipeline = creatPipeline(this.context, {})
@@ -34,7 +37,7 @@ export class AudioController {
   onerror: (err: MediaError | null) => void = () => { /* do nothing */ }
 
   currentTime() {
-    return this.offset + this.pipeline.audio.currentTime
+    return this.offset + (this.pipeline.audio.src ? this.pipeline.audio.currentTime : this.position)
   }
 
   duration() {
@@ -56,15 +59,18 @@ export class AudioController {
   }
 
   setPlaybackRate(value: number) {
+    this.playbackRate = value
     this.pipeline.audio.playbackRate = value
   }
 
   async pause() {
     await this.fadeOut()
-    this.pipeline.audio.pause()
+    this.unload()
+    await this.context.suspend()
   }
 
   async resume() {
+    this.load()
     await this.context.resume()
     await this.pipeline.audio.play()
     await this.fadeIn()
@@ -75,10 +81,15 @@ export class AudioController {
   }
 
   async seek(value: number) {
+    this.position = value - this.offset
+    if (!this.pipeline.audio.src) {
+      this.ontimeupdate(this.currentTime())
+      return
+    }
     if (!this.pipeline.audio.paused) {
       await this.fadeOut(this.fadeDuration / 2.0)
     }
-    this.pipeline.audio.currentTime = value - this.offset
+    this.pipeline.audio.currentTime = this.position
     if (!this.pipeline.audio.paused) {
       await this.fadeIn(this.fadeDuration / 2.0)
     }
@@ -94,15 +105,12 @@ export class AudioController {
     this.seekable = options.offset === undefined
 
     this.pipeline = creatPipeline(this.context, {
-      url: options.url,
       volume: this.pipeline.volumeNode.gain.value,
       replayGain: this.replayGainFactor(),
     })
-
-    const start = (options.position ?? 0) - this.offset
-    if (start > 0) {
-      this.pipeline.audio.currentTime = start
-    }
+    this.url = options.url
+    this.position = Math.max((options.position ?? 0) - this.offset, 0)
+    this.playbackRate = options.playbackRate ?? 1.0
 
     this.pipeline.audio.onerror = () => {
       this.onerror(this.pipeline.audio.error)
@@ -117,13 +125,11 @@ export class AudioController {
       this.ondurationchange(this.duration())
     }
     this.pipeline.audio.onpause = () => {
-      this.context.suspend()
       this.onpause()
     }
     this.ondurationchange(this.duration())
     this.ontimeupdate(this.currentTime())
     this.onstreamtitlechange(null)
-    this.pipeline.audio.playbackRate = options.playbackRate ?? 1.0
 
     this.statsListener?.stop()
     if (options.isStream) {
@@ -142,11 +148,8 @@ export class AudioController {
       this.statsListener?.start()
     }
 
-    if (options.isStream) {
-      this.pipeline.audio.load()
-    }
-
     if (options.paused !== true) {
+      this.load()
       try {
         await this.context.resume()
         await this.pipeline.audio.play()
@@ -161,6 +164,24 @@ export class AudioController {
     } else {
       await this.context.suspend()
     }
+  }
+
+  // Firefox keeps the output stream open while a loaded element is connected to the context, even if suspended, which
+  // stops the OS suspending the sound card. So the element only has a source while playing.
+  private load() {
+    if (this.pipeline.audio.src || !this.url) {
+      return
+    }
+    this.pipeline.audio.src = this.url
+    this.pipeline.audio.currentTime = this.position
+    this.pipeline.audio.playbackRate = this.playbackRate
+  }
+
+  private unload() {
+    this.position = this.pipeline.audio.currentTime
+    this.pipeline.audio.pause()
+    this.pipeline.audio.removeAttribute('src')
+    this.pipeline.audio.load()
   }
 
   private async fadeIn(duration: number = this.fadeDuration) {
@@ -207,8 +228,8 @@ export class AudioController {
   }
 }
 
-function creatPipeline(context: AudioContext, options: { url?: string, volume?: number, replayGain?: number }) {
-  const audio = new Audio(options.url)
+function creatPipeline(context: AudioContext, options: { volume?: number, replayGain?: number }) {
+  const audio = new Audio()
   audio.crossOrigin = 'anonymous'
   const sourceNode = context.createMediaElementSource(audio)
 
@@ -229,6 +250,8 @@ function creatPipeline(context: AudioContext, options: { url?: string, volume?: 
 
   function disconnect() {
     audio.pause()
+    audio.removeAttribute('src')
+    audio.load()
     sourceNode.disconnect()
     volumeNode.disconnect()
     replayGainNode.disconnect()
